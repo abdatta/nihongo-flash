@@ -1,7 +1,29 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { loadStoredSettings, normalizeStoredCardItems } from './appPersistence';
-import { SETTINGS_STORAGE_KEY } from './storageKeys';
+import { buildStorageImportPlan, loadStoredSettings, loadStoredStats, normalizeStoredCardItems, parseStorageImport } from './appPersistence';
+import { SETTINGS_STORAGE_KEY, STATS_STORAGE_KEY } from './storageKeys';
 import type { CardItem } from './types';
+
+describe('placement progress', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('restores placement progress from storage and distinguishes it from an older backup', () => {
+    const review = { streak: 1, reviews: 1, recentResults: [1] };
+    const stored = JSON.stringify({ word: { k2r: { ...review, passedPlacement: true }, r2k: review } });
+    vi.stubGlobal('window', { localStorage: { getItem: () => stored } });
+
+    const stats = loadStoredStats();
+    expect(stats.word.k2r?.passedPlacement).toBe(true);
+    expect(stats.word.r2k?.passedPlacement).toBeUndefined();
+
+    const backup = parseStorageImport(JSON.stringify({
+      [STATS_STORAGE_KEY]: JSON.stringify({ word: { k2r: review } }),
+    }));
+    expect(backup).not.toBeNull();
+    expect(buildStorageImportPlan({ stats }, backup!).conflicts.map(conflict => conflict.id)).toEqual(['stats:word:k2r']);
+  });
+});
 
 describe('normalizeStoredCardItems', () => {
   it('hydrates fallback frequency when stored built-in items are missing it', () => {

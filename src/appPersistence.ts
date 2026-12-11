@@ -37,16 +37,6 @@ export interface StorageImportPlan {
   };
 }
 
-export const createEmptyDirectionStats = (): DirectionStats => ({
-  streak: 0,
-  reviews: 0,
-  recentResults: [],
-  ease: DEFAULT_EASE,
-  intervalDays: 0,
-  lastReviewedAt: null,
-  dueAt: 0,
-});
-
 const normalizeStats = (storedStats: unknown): StatsMap => {
   if (!storedStats || typeof storedStats !== 'object' || Array.isArray(storedStats)) {
     return {};
@@ -101,6 +91,7 @@ const normalizeStats = (storedStats: unknown): StatsMap => {
         intervalDays,
         lastReviewedAt,
         dueAt,
+        ...(reviews > 0 && safeDirectionStats.passedPlacement === true ? { passedPlacement: true } : {}),
       };
 
       return directions;
@@ -414,6 +405,7 @@ const areDirectionStatsEqual = (left: DirectionStats, right: DirectionStats): bo
   && left.intervalDays === right.intervalDays
   && left.lastReviewedAt === right.lastReviewedAt
   && left.dueAt === right.dueAt
+  && left.passedPlacement === right.passedPlacement
   && left.recentResults.length === right.recentResults.length
   && left.recentResults.every((value, index) => value === right.recentResults[index])
 );

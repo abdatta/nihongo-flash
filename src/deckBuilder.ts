@@ -1,4 +1,5 @@
-import type { CardItem } from './types';
+import { getDirectionStats, getStrengthBucket } from './practiceStats';
+import type { CardItem, Direction, StatsMap, StrengthBucket } from './types';
 
 export const shuffleCards = <TCard>(cards: TCard[]): TCard[] => {
   const shuffled = [...cards];
@@ -65,32 +66,35 @@ export const pickExperimentalNewCards = (cards: CardItem[], count: number): Card
 };
 
 export const buildSessionQueueFromBuckets = (
-  buckets: Record<'new' | 'weak' | 'improving' | 'strong', CardItem[]>,
+  buckets: Record<StrengthBucket, CardItem[]>,
   sessionSize = 15,
 ): CardItem[] => {
-  const baseStrongTarget = Math.min(3, buckets.strong.length);
-  const nonStrongTarget = sessionSize - baseStrongTarget;
-  const learningPoolSize = buckets.weak.length + buckets.improving.length;
-  const learningTarget = Math.min(nonStrongTarget, learningPoolSize);
-  const remainingAfterLearning = nonStrongTarget - learningTarget;
-  const newTarget = Math.min(2, remainingAfterLearning, buckets.new.length);
-  const remainingAfterNew = remainingAfterLearning - newTarget;
-  const extraStrongPoolSize = Math.max(0, buckets.strong.length - baseStrongTarget);
-  const extraStrongTarget = Math.min(remainingAfterNew, extraStrongPoolSize);
-  const remainingAfterExtraStrong = remainingAfterNew - extraStrongTarget;
-  const extraNewTarget = Math.min(remainingAfterExtraStrong, Math.max(0, buckets.new.length - newTarget));
-  const strongTarget = baseStrongTarget + extraStrongTarget;
-  const weakTarget = Math.min(buckets.weak.length, learningTarget);
-  const improvingTarget = Math.min(buckets.improving.length, learningTarget - weakTarget);
+  const learningPoolSize = buckets.weak.length + buckets.improving.length + buckets.new.length;
+  if (learningPoolSize === 0) return pickRandomCards(buckets.strong, sessionSize);
+
+  // The usual 15-card mix reserves three Strong slots. Smaller scopes with
+  // few learning cards stay short so Strong cards don't crowd out practice.
+  const strongTarget = Math.min(3, Math.floor(sessionSize / 5), Math.ceil(learningPoolSize / 4), buckets.strong.length);
+  const weakTarget = Math.min(buckets.weak.length, sessionSize - strongTarget);
+  const improvingTarget = Math.min(buckets.improving.length, sessionSize - strongTarget - weakTarget);
+  const newTarget = sessionSize - strongTarget - weakTarget - improvingTarget;
 
   const selected = [
     ...pickRandomCards(buckets.strong, strongTarget),
     ...pickRandomCards(buckets.weak, weakTarget),
     ...pickRandomCards(buckets.improving, improvingTarget),
     ...(buckets.new.length > 0 && buckets.new.every(card => typeof card.order === 'number')
-      ? [...buckets.new].sort((a, b) => a.order! - b.order!).slice(0, newTarget + extraNewTarget)
-      : pickExperimentalNewCards(buckets.new, newTarget + extraNewTarget)),
+      ? [...buckets.new].sort((a, b) => a.order! - b.order!).slice(0, newTarget)
+      : pickExperimentalNewCards(buckets.new, newTarget)),
   ];
 
   return shuffleCards(selected);
+};
+
+export const buildSessionQueue = (cards: CardItem[], stats: StatsMap, direction: Direction): CardItem[] => {
+  const buckets: Record<StrengthBucket, CardItem[]> = { new: [], weak: [], improving: [], strong: [] };
+  for (const card of cards) {
+    buckets[getStrengthBucket(getDirectionStats(stats, card.id, direction))].push(card);
+  }
+  return buildSessionQueueFromBuckets(buckets);
 };

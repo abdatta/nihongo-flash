@@ -9,11 +9,9 @@ import Modal from './components/Modal';
 import StudyScopeControls, { ContentToggle } from './components/StudyScopeControls';
 import { getAllItems, getAvailableCharacterPool, getScopeLabel, getWordPool } from './studyCatalog';
 import { isWordAnswerCorrect } from './answerChecking';
-import { DAY_IN_MS, MIN_EASE, MIN_RECENT_REVIEWS_FOR_STRONG, RECENT_RESULTS_LIMIT } from './appConstants';
 import {
   buildLocalStorageExport,
   buildStorageImportPlan,
-  createEmptyDirectionStats,
   parseStorageImport,
   resolveStorageImportPlan,
   loadStoredCardItems,
@@ -23,6 +21,7 @@ import {
   type ImportConflictChoice,
   type StorageImportPlan,
 } from './appPersistence';
+import { calculateNextDirectionStats, getCorrectStreak, getDirectionStats, getReviewAccuracy, getStrengthBucket } from './practiceStats';
 import { useActivePage, useViewportHeightVar } from './appShell';
 import type {
   CardItem,
@@ -39,7 +38,6 @@ import type {
   StudyMode,
   StatsMap,
   StatsViewProps,
-  StrengthMeta,
   KanjiReadingType,
 } from './types';
 import {
@@ -66,10 +64,10 @@ import {
   KATAKANA_YOON,
 } from './studyData';
 import {
-  buildSessionQueueFromBuckets,
+  buildSessionQueue,
   buildFullDeckQueue,
-  shuffleCards,
 } from './deckBuilder';
+type SessionMode = 'regular' | 'full' | 'missed';
 type DrawEvent = React.MouseEvent<HTMLCanvasElement> | React.TouchEvent<HTMLCanvasElement>;
 type AudioConstructor = typeof AudioContext;
 
@@ -95,7 +93,6 @@ interface ToneSweepOptions {
 
 interface AnalyzedStatItem extends CardItem, DirectionStats {
   ratio: number;
-  usesRecentWindow: boolean;
   groupItems: CardItem[];
 }
 
@@ -451,224 +448,11 @@ const playSoundEffect = (audioContext: AudioContext | null, effectName: Feedback
   }
 };
 
-const clamp = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value));
-
-const hasLegacyAccuracyData = (directionStats: DirectionStats | null | undefined): boolean => (
-  typeof directionStats?.gotIt === 'number' || typeof directionStats?.missed === 'number'
-);
-
-const getLifetimeAccuracy = (directionStats: DirectionStats): number => {
-  const gotIt = directionStats.gotIt ?? 0;
-  const missed = directionStats.missed ?? 0;
-  const total = gotIt + missed;
-  return total === 0 ? 0.5 : gotIt / total;
-};
-
-const getRecentAccuracy = (directionStats: DirectionStats): number => {
-  const recentResults = directionStats?.recentResults ?? [];
-  if (recentResults.length === 0) {
-    return 0.5;
-  }
-
-  const gotItCount = recentResults.reduce<number>((total, value) => total + value, 0);
-  return gotItCount / recentResults.length;
-};
-
-const getDisplayedCorrectStreak = (directionStats: DirectionStats): number => {
-  const recentResults = directionStats.recentResults ?? [];
-
-  if (recentResults.length === 0) {
-    return Math.max(0, directionStats.streak);
-  }
-
-  let recentCorrectStreak = 0;
-  for (let index = recentResults.length - 1; index >= 0; index -= 1) {
-    if (recentResults[index] !== 1) {
-      break;
-    }
-    recentCorrectStreak += 1;
-  }
-
-  return Math.max(0, recentCorrectStreak, directionStats.streak);
-};
-
-const hasRecentClassificationData = (directionStats: DirectionStats): boolean => (
-  (directionStats?.recentResults?.length ?? 0) >= MIN_RECENT_REVIEWS_FOR_STRONG
-);
-
-const shouldUseRecentAccuracy = (directionStats: DirectionStats): boolean => (
-  !hasLegacyAccuracyData(directionStats) || hasRecentClassificationData(directionStats)
-);
-
-const getEffectiveAccuracy = (directionStats: DirectionStats): number => (
-  shouldUseRecentAccuracy(directionStats)
-    ? getRecentAccuracy(directionStats)
-    : getLifetimeAccuracy(directionStats)
-);
-
-const getPriorityAccuracy = (directionStats: DirectionStats): number => {
-  if (!hasLegacyAccuracyData(directionStats) || hasRecentClassificationData(directionStats)) {
-    return getRecentAccuracy(directionStats);
-  }
-
-  const recentCount = directionStats.recentResults.length;
-  if (recentCount === 0) {
-    return getLifetimeAccuracy(directionStats);
-  }
-
-  const recentWeight = clamp(recentCount / MIN_RECENT_REVIEWS_FOR_STRONG, 0.35, 0.85);
-  const recentAccuracy = getRecentAccuracy(directionStats);
-  const lifetimeAccuracy = getLifetimeAccuracy(directionStats);
-
-  return (recentAccuracy * recentWeight) + (lifetimeAccuracy * (1 - recentWeight));
-};
-
-const getScheduledDirectionStats = (stats: StatsMap, cardId: string, direction: Direction): DirectionStats => {
-  const existing = stats[cardId]?.[direction];
-  return existing ? { ...createEmptyDirectionStats(), ...existing } : createEmptyDirectionStats();
-};
-
-const calculateNextDirectionStats = (
-  currentDirectionStats: DirectionStats,
-  result: ReviewResult,
-  reviewedAt: number,
-): DirectionStats => {
-  const isGotIt = result === 'gotIt';
-  const nextReviews = currentDirectionStats.reviews + 1;
-  const nextRecentResults = [...currentDirectionStats.recentResults, isGotIt ? 1 : 0].slice(-RECENT_RESULTS_LIMIT) as Array<0 | 1>;
-  const legacyGotIt = currentDirectionStats.gotIt ?? 0;
-  const legacyMissed = currentDirectionStats.missed ?? 0;
-  const shouldKeepLegacyAccuracy = hasLegacyAccuracyData(currentDirectionStats) && nextRecentResults.length < MIN_RECENT_REVIEWS_FOR_STRONG;
-  const baseDirectionStats: DirectionStats = {
-    streak: isGotIt ? currentDirectionStats.streak + 1 : -1,
-    reviews: nextReviews,
-    recentResults: nextRecentResults,
-    ease: isGotIt ? clamp(currentDirectionStats.ease + 0.1, MIN_EASE, 3.0) : Math.max(MIN_EASE, currentDirectionStats.ease - 0.2),
-    intervalDays: 0,
-    lastReviewedAt: reviewedAt,
-    dueAt: reviewedAt,
-  };
-
-  if (!isGotIt) {
-    return {
-      ...baseDirectionStats,
-      ...(shouldKeepLegacyAccuracy ? { gotIt: legacyGotIt, missed: legacyMissed + 1 } : {}),
-    };
-  }
-
-  let nextIntervalDays = 1;
-  if (currentDirectionStats.reviews === 1) {
-    nextIntervalDays = 3;
-  } else if (currentDirectionStats.reviews >= 2) {
-    nextIntervalDays = Math.max(4, Math.round(Math.max(1, currentDirectionStats.intervalDays) * currentDirectionStats.ease));
-  }
-
-  return {
-    ...baseDirectionStats,
-    intervalDays: nextIntervalDays,
-    dueAt: reviewedAt + nextIntervalDays * DAY_IN_MS,
-    ...(shouldKeepLegacyAccuracy ? { gotIt: legacyGotIt + 1, missed: legacyMissed } : {}),
-  };
-};
-
-const getCardPriority = (card: CardItem, stats: StatsMap, direction: Direction, now: number) => {
-  const directionStats = getScheduledDirectionStats(stats, card.id, direction);
-  const accuracy = getPriorityAccuracy(directionStats);
-  const isNew = directionStats.reviews === 0;
-  const isDue = isNew || directionStats.dueAt <= now;
-  const overdueDays = directionStats.dueAt ? Math.max(0, (now - directionStats.dueAt) / DAY_IN_MS) : 0;
-  const upcomingDays = directionStats.dueAt > now ? (directionStats.dueAt - now) / DAY_IN_MS : 0;
-
-  let score = 0;
-
-  if (isDue) {
-    score += 72;
-  } else {
-    score += Math.max(0, 42 - upcomingDays * 12);
-  }
-
-  score += overdueDays * 18;
-  score += (1 - accuracy) * 72;
-  score += directionStats.streak < 0 ? 18 : Math.max(0, 8 - directionStats.streak * 2);
-  score += directionStats.reviews < 2 ? 14 : 0;
-  score += isNew ? 22 : 0;
-  score += accuracy < 0.6 ? 16 : 0;
-  score -= accuracy > 0.85 && directionStats.streak >= 3 ? 10 : 0;
-  score += Math.random() * 12;
-
-  return { score, isDue, isNew, accuracy, directionStats };
-};
-
-const getCardStrengthMeta = (directionStats: DirectionStats | null | undefined): StrengthMeta => {
-  if (!directionStats || directionStats.reviews === 0) {
-    return {
-      bucket: 'new',
-      label: 'New',
-      classes: 'bg-sky-500/15 text-sky-300 border border-sky-400/25',
-      usesRecentWindow: false,
-      accuracy: 0.5,
-    };
-  }
-
-  const usesRecentWindow = shouldUseRecentAccuracy(directionStats);
-  const accuracy = getEffectiveAccuracy(directionStats);
-
-  if (accuracy < 0.6 || directionStats.streak < 0) {
-    return {
-      bucket: 'weak',
-      label: 'Weak',
-      classes: 'bg-rose-500/15 text-rose-300 border border-rose-400/25',
-      usesRecentWindow,
-      accuracy,
-    };
-  }
-
-  if (
-    accuracy > 0.8 &&
-    directionStats.streak >= 3 &&
-    hasRecentClassificationData(directionStats)
-  ) {
-    return {
-      bucket: 'strong',
-      label: 'Strong',
-      classes: 'bg-emerald-500/15 text-emerald-300 border border-emerald-400/25',
-      usesRecentWindow,
-      accuracy,
-    };
-  }
-
-  return {
-    bucket: 'improving',
-    label: 'Improving',
-    classes: 'bg-amber-500/15 text-amber-300 border border-amber-400/25',
-    usesRecentWindow,
-    accuracy,
-  };
-};
-
-const buildSessionQueue = (
-  activePool: CardItem[],
-  stats: StatsMap,
-  direction: Direction,
-  sessionSize = 15,
-): CardItem[] => {
-  if (activePool.length <= sessionSize) {
-    return shuffleCards(activePool);
-  }
-
-  const buckets = activePool.reduce<Record<StrengthMeta['bucket'], CardItem[]>>((acc, card) => {
-    const directionStats = getScheduledDirectionStats(stats, card.id, direction);
-    const { bucket } = getCardStrengthMeta(directionStats);
-    acc[bucket].push(card);
-    return acc;
-  }, {
-    new: [],
-    weak: [],
-    improving: [],
-    strong: [],
-  });
-
-  return buildSessionQueueFromBuckets(buckets, sessionSize);
+const STRENGTH_BADGES = {
+  new: { label: 'New', classes: 'bg-sky-500/15 text-sky-300 border border-sky-400/25' },
+  weak: { label: 'Weak', classes: 'bg-rose-500/15 text-rose-300 border border-rose-400/25' },
+  strong: { label: 'Strong', classes: 'bg-emerald-500/15 text-emerald-300 border border-emerald-400/25' },
+  improving: { label: 'Improving', classes: 'bg-amber-500/15 text-amber-300 border border-amber-400/25' },
 };
 
 // --- COMPONENTS ---
@@ -1097,7 +881,7 @@ const Flashcard = ({
 
   const promptText = direction === 'r2k' ? card.romaji : card.char;
   const answerText = direction === 'r2k' ? card.char : card.romaji;
-  const strengthMeta = getCardStrengthMeta(directionStats);
+  const strengthMeta = STRENGTH_BADGES[getStrengthBucket(directionStats)];
   const expireCard = useCallback(() => {
     if (expiredRef.current) return;
     expiredRef.current = true;
@@ -1353,8 +1137,8 @@ const PracticeSession = ({
   onUpdateStats, onPlaySound, onTriggerHaptics, showRomaji,
 }: PracticeSessionProps) => {
   const [session, setSession] = useState(() => ({
-    queue: buildSessionQueue(activePool, stats, direction, 15),
-    index: 0, missed: [] as CardItem[], full: false, runId: 0,
+    queue: buildSessionQueue(activePool, stats, direction),
+    index: 0, missed: [] as CardItem[], mode: 'regular' as SessionMode, runId: 0,
     timeLimitSeconds: null as number | null,
   }));
   const [confirmFullRun, setConfirmFullRun] = useState(false);
@@ -1365,20 +1149,25 @@ const PracticeSession = ({
   const focusAnswerRef = useRef(false);
   const complete = session.queue.length > 0 && session.index >= session.queue.length;
   const currentCard = session.queue[session.index];
-  const startSession = (full = false, cards = activePool, timeLimitSeconds: number | null = null) => {
+  const isFullRun = session.mode === 'full';
+  const startSession = (mode: SessionMode = 'regular', timeLimitSeconds: number | null = null) => {
     assessedIds.current = new Set();
     focusAnswerRef.current = false;
-    setSession(previous => ({
-      queue: full ? buildFullDeckQueue(cards) : buildSessionQueue(cards, stats, direction, 15),
-      index: 0, missed: [], full, runId: previous.runId + 1,
-      timeLimitSeconds: full ? timeLimitSeconds : null,
-    }));
+    let queue: CardItem[];
+    if (mode === 'full') {
+      queue = buildFullDeckQueue(activePool);
+    } else if (mode === 'missed') {
+      queue = buildFullDeckQueue(session.missed);
+    } else {
+      queue = buildSessionQueue(activePool, stats, direction);
+    }
+    setSession({ queue, index: 0, missed: [], mode, runId: session.runId + 1, timeLimitSeconds });
   };
   const handleAssess = (card: CardItem, result: ReviewResult, keepAnswerFocused = false) => {
     if (card.id !== currentCard?.id || assessedIds.current.has(card.id)) return;
     assessedIds.current.add(card.id);
     focusAnswerRef.current = keepAnswerFocused;
-    onUpdateStats(card.id, result, direction);
+    onUpdateStats(card.id, result, direction, isFullRun);
     setSession(previous => ({
       ...previous, index: previous.index + 1,
       missed: result === 'missed' ? [...previous.missed, card] : previous.missed,
@@ -1387,16 +1176,16 @@ const PracticeSession = ({
   const correctCount = session.index - session.missed.length;
   const progressPercent = session.queue.length ? Math.min(100, session.index / session.queue.length * 100) : 0;
   return (
-    <div className={`flex-1 overflow-y-auto px-4 pb-28 pt-5 ${session.full ? 'bg-[radial-gradient(ellipse_at_top,rgba(234,88,12,0.1),transparent_65%)]' : ''}`}>
+    <div className={`flex-1 overflow-y-auto px-4 pb-28 pt-5 ${isFullRun ? 'bg-[radial-gradient(ellipse_at_top,rgba(234,88,12,0.1),transparent_65%)]' : ''}`}>
       <div className="mx-auto flex min-h-full w-full max-w-sm flex-col">
-        {!session.full && <div className="mb-4 flex items-center gap-3">
+        {!isFullRun && <div className="mb-4 flex items-center gap-3">
           <button onClick={() => setConfirmFullRun(true)} disabled={activePool.length === 0} aria-label="Full deck run" title="Full deck run" className="flex h-16 w-16 shrink-0 items-center justify-center rounded-2xl border border-zinc-800 bg-zinc-900/70 text-orange-300/80 transition hover:border-orange-400/40 hover:bg-orange-500/10 hover:text-orange-200 focus-visible:outline focus-visible:outline-orange-300 disabled:cursor-not-allowed disabled:opacity-30"><Flame size={23} aria-hidden="true" /></button>
           <button onClick={onChangeContent} className="flex min-h-16 min-w-0 flex-1 items-center justify-between gap-3 rounded-2xl border border-zinc-800 bg-zinc-900/70 p-3 text-left transition hover:border-zinc-600">
             <span className="min-w-0"><span className="block text-sm font-semibold text-zinc-200">{scopeLabel}</span><span className="mt-1 block text-xs text-emerald-400">Change content · {activePool.length} items</span></span>
             <SlidersHorizontal size={18} className="shrink-0 text-zinc-500" />
           </button>
         </div>}
-        {session.full && <section aria-label="Full deck challenge" className="mb-6 rounded-2xl border border-orange-500/30 bg-gradient-to-br from-orange-500/15 via-orange-950/30 to-zinc-950 p-4 shadow-[0_8px_40px_-20px_rgba(249,115,22,0.55)]">
+        {isFullRun && <section aria-label="Full deck challenge" className="mb-6 rounded-2xl border border-orange-500/30 bg-gradient-to-br from-orange-500/15 via-orange-950/30 to-zinc-950 p-4 shadow-[0_8px_40px_-20px_rgba(249,115,22,0.55)]">
           <div className="mb-4 flex items-center gap-3">
             <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-orange-400/30 bg-orange-500/15 text-orange-300 shadow-[0_0_24px_-8px_rgba(251,146,60,0.7)]"><Flame size={25} aria-hidden="true" /></span>
             <div className="min-w-0 flex-1"><h2 className="text-lg font-bold tracking-tight text-orange-100">Full deck challenge</h2><p className="text-xs text-orange-200/70">{scopeLabel}</p></div>
@@ -1420,31 +1209,31 @@ const PracticeSession = ({
           </div>
         ) : complete ? (
           <div className="space-y-5 py-6 text-center">
-            <div className={`mx-auto flex h-20 w-20 items-center justify-center rounded-full ${session.full ? 'border border-orange-400/30 bg-orange-500/15 text-amber-300 shadow-[0_0_45px_-12px_rgba(249,115,22,0.6)]' : session.missed.length ? 'bg-amber-500/10 text-amber-300' : 'bg-emerald-500/10 text-emerald-400'}`}>{session.full ? <Trophy size={40} aria-hidden="true" /> : <Check size={40} />}</div>
-            <h2 className={`text-3xl font-bold ${session.full ? 'text-orange-100' : ''}`}>{session.full ? (session.missed.length ? 'Challenge complete' : 'Challenge conquered!') : 'Session complete'}</h2>
+            <div className={`mx-auto flex h-20 w-20 items-center justify-center rounded-full ${isFullRun ? 'border border-orange-400/30 bg-orange-500/15 text-amber-300 shadow-[0_0_45px_-12px_rgba(249,115,22,0.6)]' : session.missed.length ? 'bg-amber-500/10 text-amber-300' : 'bg-emerald-500/10 text-emerald-400'}`}>{isFullRun ? <Trophy size={40} aria-hidden="true" /> : <Check size={40} />}</div>
+            <h2 className={`text-3xl font-bold ${isFullRun ? 'text-orange-100' : ''}`}>{isFullRun ? (session.missed.length ? 'Challenge complete' : 'Challenge conquered!') : 'Session complete'}</h2>
             <p className="text-zinc-400">You remembered <span className="font-semibold text-zinc-100">{correctCount} of {session.queue.length}</span> items.</p>
-            {session.full && <p role="status" className={`font-semibold ${session.missed.length ? 'text-amber-300' : 'text-emerald-400'}`}>{session.missed.length ? `Not passed · ${session.missed.length} to revisit` : 'Passed · every item remembered'}</p>}
+            {isFullRun && <p role="status" className={`font-semibold ${session.missed.length ? 'text-amber-300' : 'text-emerald-400'}`}>{session.missed.length ? `${correctCount} marked Strong · ${session.missed.length} to revisit` : 'Passed · every item marked Strong'}</p>}
             {session.missed.length > 0 && <div className="rounded-2xl border border-zinc-800 p-4 text-left">
               <h3 className="mb-3 text-sm font-semibold text-zinc-300">Items to revisit</h3>
               <ul className="space-y-3">{session.missed.map(card => <li key={card.id} className="flex flex-wrap justify-between gap-x-4 gap-y-1"><span lang="ja" className="text-xl">{card.char}</span><span className="text-sm text-zinc-400">{card.meanings?.join(', ') || card.romaji}</span></li>)}</ul>
-              <button onClick={() => startSession(false, session.missed)} className="mt-4 w-full rounded-xl bg-zinc-800 px-4 py-3 text-sm font-semibold text-emerald-300">Review missed items</button>
+              <button onClick={() => startSession('missed')} className="mt-4 w-full rounded-xl bg-zinc-800 px-4 py-3 text-sm font-semibold text-emerald-300">Review missed items</button>
             </div>}
-            <button onClick={() => startSession()} className="flex w-full items-center justify-center gap-2 rounded-xl bg-zinc-100 px-5 py-4 font-bold text-zinc-950">{session.full ? 'Back to regular session' : 'Start next session'}<ArrowRight size={18} /></button>
+            <button onClick={() => startSession()} className="flex w-full items-center justify-center gap-2 rounded-xl bg-zinc-100 px-5 py-4 font-bold text-zinc-950">{session.mode === 'regular' ? 'Start next session' : 'Back to regular session'}<ArrowRight size={18} /></button>
           </div>
         ) : currentCard ? (
           <>
-            {!session.full && <div className="mb-3 flex items-center justify-between gap-3 text-xs font-medium text-zinc-400"><span>Regular session · {direction === 'k2r' ? 'Recognize' : 'Recall'}</span><span>Card {session.index + 1} of {session.queue.length}</span></div>}
-            {!session.full && <div role="progressbar" aria-label="Session progress" aria-valuenow={session.index} aria-valuemin={0} aria-valuemax={session.queue.length} className="mb-5 h-1 overflow-hidden rounded-full bg-zinc-800"><div className="h-full bg-emerald-400 transition-all" style={{ width: `${progressPercent}%` }} /></div>}
-            <Flashcard key={`${session.runId}:${session.index}`} card={currentCard} direction={direction} directionStats={getScheduledDirectionStats(stats, currentCard.id, direction)} onAssess={handleAssess} onPlaySound={onPlaySound} onTriggerHaptics={onTriggerHaptics} showRomaji={showRomaji} challenge={session.full} timeLimitSeconds={session.timeLimitSeconds} focusAnswer={focusAnswerRef.current} />
-            {session.full && <div className="mt-5 grid grid-cols-2 gap-3 text-center"><div className="rounded-xl border border-orange-400/15 bg-orange-500/5 px-3 py-3"><span className="block text-xl font-bold tabular-nums text-orange-100">{correctCount}</span><span className="text-xs text-orange-200/60">Remembered</span></div><div className="rounded-xl border border-zinc-800 bg-zinc-900/40 px-3 py-3"><span className={`block text-xl font-bold tabular-nums ${session.missed.length ? 'text-rose-300' : 'text-zinc-300'}`}>{session.missed.length}</span><span className="text-xs text-zinc-500">Missed</span></div></div>}
+            {!isFullRun && <div className="mb-3 flex items-center justify-between gap-3 text-xs font-medium text-zinc-400"><span>{session.mode === 'missed' ? 'Missed items' : 'Regular session'} · {direction === 'k2r' ? 'Recognize' : 'Recall'}</span><span>Card {session.index + 1} of {session.queue.length}</span></div>}
+            {!isFullRun && <div role="progressbar" aria-label="Session progress" aria-valuenow={session.index} aria-valuemin={0} aria-valuemax={session.queue.length} className="mb-5 h-1 overflow-hidden rounded-full bg-zinc-800"><div className="h-full bg-emerald-400 transition-all" style={{ width: `${progressPercent}%` }} /></div>}
+            <Flashcard key={`${session.runId}:${session.index}`} card={currentCard} direction={direction} directionStats={getDirectionStats(stats, currentCard.id, direction)} onAssess={handleAssess} onPlaySound={onPlaySound} onTriggerHaptics={onTriggerHaptics} showRomaji={showRomaji} challenge={isFullRun} timeLimitSeconds={session.timeLimitSeconds} focusAnswer={focusAnswerRef.current} />
+            {isFullRun && <div className="mt-5 grid grid-cols-2 gap-3 text-center"><div className="rounded-xl border border-orange-400/15 bg-orange-500/5 px-3 py-3"><span className="block text-xl font-bold tabular-nums text-orange-100">{correctCount}</span><span className="text-xs text-orange-200/60">Remembered</span></div><div className="rounded-xl border border-zinc-800 bg-zinc-900/40 px-3 py-3"><span className={`block text-xl font-bold tabular-nums ${session.missed.length ? 'text-rose-300' : 'text-zinc-300'}`}>{session.missed.length}</span><span className="text-xs text-zinc-500">Missed</span></div></div>}
           </>
         ) : null}
-        {session.full && !complete && <button onClick={() => startSession()} className="mt-5 min-h-11 w-full text-sm text-zinc-500 hover:text-zinc-300">Back to regular session</button>}
+        {isFullRun && !complete && <button onClick={() => startSession()} className="mt-5 min-h-11 w-full text-sm text-zinc-500 hover:text-zinc-300">Back to regular session</button>}
         </div>
       </div>
       {confirmFullRun && <Modal title="Ready for a full deck run?" onClose={() => setConfirmFullRun(false)}>
         <div className="mb-4 flex items-center gap-3 rounded-2xl border border-orange-400/25 bg-gradient-to-br from-orange-500/15 to-orange-950/20 p-4"><Flame size={28} className="shrink-0 text-orange-300" aria-hidden="true" /><div><p className="font-semibold text-orange-100">{scopeLabel}</p><p className="mt-1 text-sm text-orange-200/70">{direction === 'k2r' ? 'Recognize' : 'Recall'} · {activePool.length} items</p></div></div>
-        <p className="leading-relaxed text-zinc-300">Use this after learning the deck for a quick check of what you remember. You'll see every item once, in random order. Get them all right to pass; any misses show you what to revisit.</p>
+        <p className="leading-relaxed text-zinc-300">You'll see every selected item once in random order. Correct answers mark items Strong for this practice direction. Get every item right to pass the challenge.</p>
         {direction === 'r2k' && studyMode === 'characters' && <p className="mt-3 text-sm text-zinc-500">Handwriting is self-assessed using Got it and Missed.</p>}
         <div className="mt-5 space-y-3">
           <ContentToggle label="Timed run" checked={timedRun} onChange={setTimedRun} />
@@ -1454,7 +1243,7 @@ const PracticeSession = ({
             {!validTimeLimit && <p role="alert" className="mt-2 text-xs text-rose-300">Choose a whole number from 1 to 60 seconds.</p>}
           </div>}
         </div>
-        <div className="mt-6 grid grid-cols-2 gap-3"><button onClick={() => setConfirmFullRun(false)} className="rounded-xl border border-zinc-700 px-3 py-3 text-sm font-semibold">Not now</button><button disabled={timedRun && !validTimeLimit} onClick={() => { startSession(true, activePool, timedRun && validTimeLimit ? Number(secondsPerItem) : null); setConfirmFullRun(false); }} className="flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-orange-500 to-amber-400 px-3 py-3 text-sm font-bold text-orange-950 shadow-[0_0_24px_-10px_rgba(249,115,22,0.6)] hover:from-orange-400 hover:to-amber-300 disabled:cursor-not-allowed disabled:opacity-40"><Flame size={16} aria-hidden="true" />Start full run</button></div>
+        <div className="mt-6 grid grid-cols-2 gap-3"><button onClick={() => setConfirmFullRun(false)} className="rounded-xl border border-zinc-700 px-3 py-3 text-sm font-semibold">Not now</button><button disabled={timedRun && !validTimeLimit} onClick={() => { startSession('full', timedRun && validTimeLimit ? Number(secondsPerItem) : null); setConfirmFullRun(false); }} className="flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-orange-500 to-amber-400 px-3 py-3 text-sm font-bold text-orange-950 shadow-[0_0_24px_-10px_rgba(249,115,22,0.6)] hover:from-orange-400 hover:to-amber-300 disabled:cursor-not-allowed disabled:opacity-40"><Flame size={16} aria-hidden="true" />Start full run</button></div>
       </Modal>}
     </div>
   );
@@ -1500,14 +1289,8 @@ const StatsView = ({
     visibleGroups.forEach(groupItems => {
       const analyzedItems = groupItems
         .map(item => {
-          const itemStat = getScheduledDirectionStats(stats, item.id, direction);
-          const strengthMeta = getCardStrengthMeta(itemStat);
-
-          return {
-            item,
-            itemStat,
-            strengthMeta,
-          };
+          const itemStat = getDirectionStats(stats, item.id, direction);
+          return { item, itemStat };
         })
         .sort((a, b) => {
           if (b.itemStat.reviews !== a.itemStat.reviews) {
@@ -1523,18 +1306,18 @@ const StatsView = ({
         return;
       }
 
-      const { item, itemStat, strengthMeta } = introducedItem;
+      const { item, itemStat } = introducedItem;
+      const bucket = getStrengthBucket(itemStat);
       const analyzedStatItem: AnalyzedStatItem = {
         ...item,
         ...itemStat,
-        ratio: strengthMeta.accuracy,
-        usesRecentWindow: strengthMeta.usesRecentWindow,
+        ratio: getReviewAccuracy(itemStat),
         groupItems,
       };
 
-      if (strengthMeta.bucket === 'weak') {
+      if (bucket === 'weak') {
         weak.push(analyzedStatItem);
-      } else if (strengthMeta.bucket === 'strong') {
+      } else if (bucket === 'strong') {
         strong.push(analyzedStatItem);
       } else {
         improving.push(analyzedStatItem);
@@ -1649,24 +1432,24 @@ const StatsView = ({
     item,
     colorClass,
     ratio,
-    usesRecentWindow,
+    hasRecentResults,
   }: {
     item: AnalyzedStatItem | CardItem;
     colorClass: string;
     ratio?: number;
-    usesRecentWindow?: boolean;
+    hasRecentResults?: boolean;
   }) => (
     <button
       type="button"
       onClick={() => setSelectedItem(item)}
       className="relative flex min-w-[4.75rem] flex-col items-center justify-center rounded-2xl border border-zinc-800 bg-zinc-900 px-4 py-3 text-center transition-colors hover:border-zinc-700 hover:bg-zinc-800/90"
     >
-      {typeof usesRecentWindow === 'boolean' ? (
+      {typeof hasRecentResults === 'boolean' ? (
         <span
           className={`absolute right-2 top-2 h-2.5 w-2.5 rounded-full ${
-            usesRecentWindow ? 'bg-emerald-400' : 'bg-rose-400'
+            hasRecentResults ? 'bg-emerald-400' : 'bg-rose-400'
           }`}
-          title={usesRecentWindow ? 'Using recent reviews' : 'Using older long-term stats'}
+          title={hasRecentResults ? 'Accuracy from recent reviews' : 'Accuracy from older review history'}
         />
       ) : null}
       <span className="mb-1 text-2xl font-bold text-zinc-100">{item.char}</span>
@@ -1702,7 +1485,7 @@ const StatsView = ({
       ) : (
         <div className="flex flex-wrap gap-3">
           {items.map(item => (
-            <StatTile key={item.id} item={item} colorClass={colorClass} ratio={item.ratio} usesRecentWindow={item.usesRecentWindow} />
+            <StatTile key={item.id} item={item} colorClass={colorClass} ratio={item.ratio} hasRecentResults={item.recentResults.length > 0} />
           ))}
         </div>
       )}
@@ -1801,7 +1584,7 @@ const StatsView = ({
                   </div>
                   <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4">
                     <p className="text-xs font-bold uppercase tracking-[0.24em] text-zinc-500">Streak</p>
-                    <p className="mt-2 text-2xl font-bold text-zinc-100">{getDisplayedCorrectStreak(selectedItem)}</p>
+                    <p className="mt-2 text-2xl font-bold text-zinc-100">{getCorrectStreak(selectedItem)}</p>
                   </div>
                 </div>
               </div>
@@ -2148,9 +1931,12 @@ const SettingsView = ({
     const directionStats = source === 'local' ? conflict.localValue : conflict.importedValue;
     const statTiles = [
       { label: 'Reviews', value: String(directionStats.reviews) },
-      { label: 'Streak', value: String(getDisplayedCorrectStreak(directionStats)) },
+      { label: 'Streak', value: String(getCorrectStreak(directionStats)) },
       { label: 'Recent', value: getRecentAccuracySummary(directionStats) },
     ];
+    if (conflict.localValue.passedPlacement || conflict.importedValue.passedPlacement) {
+      statTiles.push({ label: 'Placement', value: directionStats.passedPlacement ? 'Passed' : '—' });
+    }
 
     return (
       <div className="mt-3 grid gap-2 sm:grid-cols-3">
@@ -2503,7 +2289,6 @@ export default function App() {
   const audioContextRef = useRef<AudioContext | null>(null);
   const hapticsSupported = useMemo(() => isLikelyHapticsSupported(), []);
   
-  // Stats map: { [id]: { r2k: { gotIt, missed, streak }, k2r: { gotIt, missed, streak } } }
   const [stats, setStats] = useState<StatsMap>(() => loadStoredStats());
 
   const allItems = useMemo(() => getAllItems(settings, customItems, wordItems), [customItems, settings.studyMode, wordItems]);
@@ -2517,11 +2302,12 @@ export default function App() {
     return filterActiveCharacterPoolByReading(availableCharacterPool, settings);
   }, [availableCharacterPool, settings, wordItems]);
 
-  const updateStats = useCallback((id: string, result: ReviewResult, direction: Direction) => {
+  const updateStats = useCallback((id: string, result: ReviewResult, direction: Direction, isPlacement: boolean) => {
+    const reviewedAt = Date.now();
     setStats(prev => {
       const currentOverall = prev[id] || {};
-      const currentDir = getScheduledDirectionStats(prev, id, direction);
-      const nextDir = calculateNextDirectionStats(currentDir, result, Date.now());
+      const currentDir = getDirectionStats(prev, id, direction);
+      const nextDir = calculateNextDirectionStats(currentDir, result, reviewedAt, isPlacement);
       
       return {
         ...prev,

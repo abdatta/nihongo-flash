@@ -57,6 +57,8 @@ export interface DirectionStats {
   intervalDays: number;
   lastReviewedAt: number | null;
   dueAt: number;
+  // A correct full-run answer remains placement evidence until the next miss.
+  passedPlacement?: true;
 }
 
 export type CardStats = Partial<Record<Direction, DirectionStats>>;
@@ -88,14 +90,6 @@ export interface SettingsState {
   hapticsEnabled: boolean;
 }
 
-export interface StrengthMeta {
-  bucket: StrengthBucket;
-  label: string;
-  classes: string;
-  usesRecentWindow: boolean;
-  accuracy: number;
-}
-
 export interface PracticeSessionProps {
   activePool: CardItem[];
   studyMode: StudyMode;
@@ -104,7 +98,7 @@ export interface PracticeSessionProps {
   scopeLabel: string;
   onChangeContent: () => void;
   showRomaji?: boolean;
-  onUpdateStats: (id: string, result: ReviewResult, direction: Direction) => void;
+  onUpdateStats: (id: string, result: ReviewResult, direction: Direction, isPlacement: boolean) => void;
   onPlaySound?: (effectName: FeedbackEffect) => void;
   onTriggerHaptics?: (effectName: FeedbackEffect) => void;
 }

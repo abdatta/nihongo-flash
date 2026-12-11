@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildSessionQueueFromBuckets,
+  buildSessionQueue,
   buildFullDeckQueue,
   pickExperimentalNewCards,
 } from './deckBuilder';
+import { calculateNextDirectionStats, getDirectionStats } from './practiceStats';
 import type { CardItem } from './types';
 
 const makeCard = (id: string, frequency?: number): CardItem => ({
@@ -105,7 +107,7 @@ describe('buildSessionQueueFromBuckets', () => {
     const queue = buildSessionQueueFromBuckets({
       strong: [makeCard('strong-1'), makeCard('strong-2')],
       weak: [makeCard('weak-1')],
-      improving: [makeCard('improving-1')],
+      improving: [makeCard('improving-1'), makeCard('improving-2')],
       new: [makeCard('new-low', 1), makeCard('new-high', 10), makeCard('new-custom')],
     }, 5);
 
@@ -124,6 +126,36 @@ describe('buildSessionQueueFromBuckets', () => {
       ],
     }, 2);
     expect(queue.map(card => card.id).sort()).toEqual(['first', 'second']);
+  });
+});
+
+describe('regular sessions after a full run', () => {
+  it('uses the Kiki JLPT mix when at least 12 cards still need practice', () => {
+    const queue = buildSessionQueueFromBuckets({
+      strong: Array.from({ length: 20 }, (_, index) => makeCard(`strong-${index}`)),
+      weak: Array.from({ length: 10 }, (_, index) => makeCard(`weak-${index}`)),
+      improving: Array.from({ length: 4 }, (_, index) => makeCard(`improving-${index}`)),
+      new: [makeCard('new')],
+    });
+
+    expect(queue).toHaveLength(15);
+    expect(queue.filter(card => card.id.startsWith('strong-'))).toHaveLength(3);
+    expect(queue.filter(card => card.id.startsWith('weak-'))).toHaveLength(10);
+    expect(queue.filter(card => card.id.startsWith('improving-'))).toHaveLength(2);
+  });
+
+  it('prioritizes misses in short filtered scopes and keeps directions independent', () => {
+    const cards = Array.from({ length: 10 }, (_, index) => makeCard(`card-${index}`));
+    const stats = Object.fromEntries(cards.map((card, index) => [
+      card.id,
+      { k2r: calculateNextDirectionStats(getDirectionStats({}, card.id, 'k2r'), index < 6 ? 'gotIt' : 'missed', 0, true) },
+    ]));
+
+    const recognize = buildSessionQueue(cards, stats, 'k2r');
+    expect(recognize).toHaveLength(5);
+    expect(recognize).toEqual(expect.arrayContaining(cards.slice(6)));
+    expect(buildSessionQueue(cards, stats, 'r2k')).toHaveLength(10);
+    expect(buildSessionQueue(cards.slice(0, 6), stats, 'k2r')).toHaveLength(6);
   });
 });
 
